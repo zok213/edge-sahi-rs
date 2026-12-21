@@ -7,6 +7,7 @@ pub mod backend;
 pub mod batch;
 pub mod decode;
 pub mod fusion;
+pub mod metrics;
 pub mod preprocess;
 pub mod tiler;
 
@@ -14,6 +15,7 @@ pub use backend::{MockNpuBackend, NpuBackend, SahiEngine};
 pub use batch::{TileBatch, schedule_batches};
 pub use decode::{BBox, Detection, decode_yolo_standard, decode_yolo26_end2end};
 pub use fusion::{class_aware_nms, weighted_boxes_fusion};
+pub use metrics::{EvalSummary, evaluate_detections};
 pub use preprocess::{resize_rgb_bilinear, rgb_to_nchw_f32};
 pub use tiler::{TileConfig, TileRect, altitude_adaptive_tile_size, crop_rgb_tile, plan_tiles};
 
@@ -239,5 +241,84 @@ mod tests {
         };
         assert!(schedule_batches(&[tile], 0).is_empty());
         assert!(schedule_batches(&[], 4).is_empty());
+    }
+
+    #[test]
+    fn evaluate_detections_scores_exact_and_missed_boxes() {
+        let gt1 = Detection {
+            bbox: BBox {
+                x1: 0.0,
+                y1: 0.0,
+                x2: 100.0,
+                y2: 100.0,
+            },
+            score: 1.0,
+            class_id: 0,
+        };
+        let gt2 = Detection {
+            bbox: BBox {
+                x1: 200.0,
+                y1: 200.0,
+                x2: 300.0,
+                y2: 300.0,
+            },
+            score: 1.0,
+            class_id: 0,
+        };
+        let pred_tp = Detection {
+            bbox: BBox {
+                x1: 2.0,
+                y1: 2.0,
+                x2: 102.0,
+                y2: 102.0,
+            },
+            score: 0.9,
+            class_id: 0,
+        };
+        let pred_fp = Detection {
+            bbox: BBox {
+                x1: 500.0,
+                y1: 500.0,
+                x2: 600.0,
+                y2: 600.0,
+            },
+            score: 0.6,
+            class_id: 0,
+        };
+        let summary = evaluate_detections(&[pred_tp, pred_fp], &[gt1, gt2], 0.5);
+        assert_eq!(summary.true_positives, 1);
+        assert_eq!(summary.false_positives, 1);
+        assert_eq!(summary.false_negatives, 1);
+        assert!((summary.precision - 0.5).abs() < 1e-5);
+        assert!((summary.recall - 0.5).abs() < 1e-5);
+        assert!((summary.f1 - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn evaluate_detections_enforces_class_match() {
+        let gt = Detection {
+            bbox: BBox {
+                x1: 0.0,
+                y1: 0.0,
+                x2: 100.0,
+                y2: 100.0,
+            },
+            score: 1.0,
+            class_id: 1,
+        };
+        let pred_wrong_cls = Detection {
+            bbox: BBox {
+                x1: 0.0,
+                y1: 0.0,
+                x2: 100.0,
+                y2: 100.0,
+            },
+            score: 0.95,
+            class_id: 0,
+        };
+        let summary = evaluate_detections(&[pred_wrong_cls], &[gt], 0.5);
+        assert_eq!(summary.true_positives, 0);
+        assert_eq!(summary.false_positives, 1);
+        assert_eq!(summary.false_negatives, 1);
     }
 }
