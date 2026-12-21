@@ -1,3 +1,5 @@
+//! Command-line 4K tiling and Weighted Boxes Fusion benchmark for `edge-sahi-rs`.
+
 use std::time::Instant;
 
 use edge_sahi_rs::{MockNpuBackend, SahiEngine, TileConfig};
