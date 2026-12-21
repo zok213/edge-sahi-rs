@@ -1,0 +1,182 @@
+//! Zero-dependency Rust SAHI tiling, YOLO26/YOLOv8 decoding, and Weighted Boxes Fusion engine
+//! for fixed-tensor Edge NPUs (Hailo, Qualcomm QNN, Rockchip RKNN, and NVIDIA Jetson).
+
+#![forbid(unsafe_code)]
+
+pub mod backend;
+pub mod decode;
+pub mod fusion;
+pub mod tiler;
+
+pub use backend::{MockNpuBackend, NpuBackend, SahiEngine};
+pub use decode::{BBox, Detection, decode_yolo_standard, decode_yolo26_end2end};
+pub use fusion::{class_aware_nms, weighted_boxes_fusion};
+pub use tiler::{TileConfig, TileRect, altitude_adaptive_tile_size, crop_rgb_tile, plan_tiles};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn plan_tiles_covers_4k_edges_cleanly() {
+        let cfg = TileConfig {
+            frame_width: 3840,
+            frame_height: 2160,
+            tile_width: 640,
+            tile_height: 640,
+            overlap_ratio: 0.2,
+        };
+        let tiles = plan_tiles(&cfg);
+        assert!(!tiles.is_empty());
+        assert!(tiles.iter().all(|t| t.x + t.width <= cfg.frame_width));
+        assert!(tiles.iter().all(|t| t.y + t.height <= cfg.frame_height));
+        assert!(tiles.iter().any(|t| t.x + t.width == cfg.frame_width));
+        assert!(tiles.iter().any(|t| t.y + t.height == cfg.frame_height));
+    }
+
+    #[test]
+    fn plan_tiles_handles_degenerate_sizes() {
+        let cfg = TileConfig {
+            frame_width: 0,
+            frame_height: 480,
+            tile_width: 640,
+            tile_height: 640,
+            overlap_ratio: 0.2,
+        };
+        assert!(plan_tiles(&cfg).is_empty());
+    }
+
+    #[test]
+    fn altitude_adaptive_tile_aligns_to_32() {
+        let low = altitude_adaptive_tile_size(20.0, 640, 320, 960);
+        let high = altitude_adaptive_tile_size(90.0, 640, 320, 960);
+        assert_eq!(low % 32, 0);
+        assert_eq!(high % 32, 0);
+        assert!(high < low);
+    }
+
+    #[test]
+    fn crop_rgb_tile_extracts_exact_pixels() {
+        let fw = 4_u32;
+        let fh = 4_u32;
+        let mut frame = vec![0_u8; (fw * fh * 3) as usize];
+        // Mark pixel (x=2, y=1) with (10, 20, 30)
+        let idx = ((fh as usize / 4) * fw as usize + 2) * 3;
+        frame[idx..idx + 3].copy_from_slice(&[10, 20, 30]);
+
+        let tile = TileRect {
+            x: 2,
+            y: 1,
+            width: 2,
+            height: 2,
+        };
+        let crop = crop_rgb_tile(&frame, fw, fh, tile);
+        assert_eq!(crop.len(), 2 * 2 * 3);
+        assert_eq!(&crop[0..3], &[10, 20, 30]);
+    }
+
+    #[test]
+    fn decode_yolo26_end2end_projects_into_frame_space() {
+        let tile = TileRect {
+            x: 500,
+            y: 200,
+            width: 640,
+            height: 640,
+        };
+        let flat = [
+            10.0, 20.0, 110.0, 220.0, 0.9, 1.0, // valid
+            10.0, 20.0, 50.0, 60.0, 0.2, 0.0, // low score
+            10.0, 20.0, 50.0, 60.0, 0.8, -1.0, // invalid class
+        ];
+        let dets = decode_yolo26_end2end(&flat, 3, (640, 640), tile, 0.5);
+        assert_eq!(dets.len(), 1);
+        assert_eq!(dets[0].class_id, 1);
+        assert!((dets[0].bbox.x1 - 510.0).abs() < 1e-4);
+        assert!((dets[0].bbox.y1 - 220.0).abs() < 1e-4);
+        assert!((dets[0].bbox.x2 - 610.0).abs() < 1e-4);
+        assert!((dets[0].bbox.y2 - 420.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn decode_yolo_standard_handles_channel_major_tensor() {
+        let tile = TileRect {
+            x: 100,
+            y: 50,
+            width: 640,
+            height: 640,
+        };
+        // Shape [6, 2] (4 box + 2 classes, 2 anchors)
+        let flat = [
+            100.0, 300.0, // xc
+            100.0, 200.0, // yc
+            40.0, 60.0, // w
+            40.0, 80.0, // h
+            0.1, 0.85, // class 0
+            0.9, 0.2, // class 1
+        ];
+        let dets = decode_yolo_standard(&flat, 2, 2, (640, 640), tile, 0.5);
+        assert_eq!(dets.len(), 2);
+        assert_eq!(dets[0].class_id, 1);
+        assert!((dets[0].bbox.x1 - 180.0).abs() < 1e-4);
+        assert_eq!(dets[1].class_id, 0);
+        assert!((dets[1].bbox.y2 - 290.0).abs() < 1e-4);
+    }
+
+    #[test]
+    fn nms_and_wbf_fuse_cross_tile_duplicates() {
+        let d1 = Detection {
+            bbox: BBox {
+                x1: 100.0,
+                y1: 100.0,
+                x2: 200.0,
+                y2: 200.0,
+            },
+            score: 0.9,
+            class_id: 0,
+        };
+        let d2 = Detection {
+            bbox: BBox {
+                x1: 108.0,
+                y1: 104.0,
+                x2: 208.0,
+                y2: 204.0,
+            },
+            score: 0.6,
+            class_id: 0,
+        };
+        let d_other = Detection {
+            bbox: BBox {
+                x1: 100.0,
+                y1: 100.0,
+                x2: 200.0,
+                y2: 200.0,
+            },
+            score: 0.7,
+            class_id: 1,
+        };
+
+        let nms = class_aware_nms(&[d1, d2, d_other], 0.5);
+        assert_eq!(nms.len(), 2);
+
+        let wbf = weighted_boxes_fusion(&[d1, d2, d_other], 0.5, 0.25);
+        assert_eq!(wbf.len(), 2);
+        let fused_x1 = (100.0 * 0.9 + 108.0 * 0.6) / 1.5;
+        assert!((wbf[0].bbox.x1 - fused_x1).abs() < 1e-3);
+    }
+
+    #[test]
+    fn sahi_engine_runs_end_to_end_with_mock_backend() {
+        let cfg = TileConfig {
+            frame_width: 1280,
+            frame_height: 720,
+            tile_width: 640,
+            tile_height: 640,
+            overlap_ratio: 0.25,
+        };
+        let frame = vec![128_u8; (cfg.frame_width * cfg.frame_height * 3) as usize];
+        let mut engine = SahiEngine::new(MockNpuBackend::new((640, 640)));
+        let (fused, tile_count) = engine.run_frame(&frame, &cfg, true, 0.5);
+        assert!(tile_count >= 4);
+        assert!(!fused.is_empty());
+    }
+}

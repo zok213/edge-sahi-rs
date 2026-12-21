@@ -1,0 +1,20 @@
+[package]
+name = "edge-sahi-rs"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Zero-dependency Rust Slicing-Aided Hyper Inference (SAHI), altitude-adaptive tiling, YOLO26/YOLOv8 decoders, and Weighted Boxes Fusion for fixed-tensor Edge NPUs (Hailo, Qualcomm QNN, Rockchip RKNN, Jetson)."
+repository = "https://github.com/zok213/edge-sahi-rs"
+keywords = ["edge-ai", "npu", "sahi", "yolo", "computer-vision"]
+categories = ["computer-vision", "embedded"]
+
+[dependencies]
+
+[lints.rust]
+unsafe_code = "forbid"
+missing_docs = "warn"
+missing_debug_implementations = "warn"
+
+[profile.release]
+codegen-units = 1
+lto = "thin"
