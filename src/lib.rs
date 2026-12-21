@@ -188,7 +188,7 @@ mod tests {
 
     #[test]
     fn resize_rgb_bilinear_preserves_solid_color() {
-        let src = vec![42_u8, 128, 250].repeat(4 * 4);
+        let src = [42_u8, 128, 250].repeat(4 * 4);
         let dst = resize_rgb_bilinear(&src, 4, 4, 6, 6);
         assert_eq!(dst.len(), 6 * 6 * 3);
         assert_eq!(&dst[0..3], &[42, 128, 250]);
