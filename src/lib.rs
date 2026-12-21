@@ -6,11 +6,13 @@
 pub mod backend;
 pub mod decode;
 pub mod fusion;
+pub mod preprocess;
 pub mod tiler;
 
 pub use backend::{MockNpuBackend, NpuBackend, SahiEngine};
 pub use decode::{BBox, Detection, decode_yolo_standard, decode_yolo26_end2end};
 pub use fusion::{class_aware_nms, weighted_boxes_fusion};
+pub use preprocess::{resize_rgb_bilinear, rgb_to_nchw_f32};
 pub use tiler::{TileConfig, TileRect, altitude_adaptive_tile_size, crop_rgb_tile, plan_tiles};
 
 #[cfg(test)]
@@ -178,5 +180,27 @@ mod tests {
         let (fused, tile_count) = engine.run_frame(&frame, &cfg, true, 0.5);
         assert!(tile_count >= 4);
         assert!(!fused.is_empty());
+    }
+
+    #[test]
+    fn resize_rgb_bilinear_preserves_solid_color() {
+        let src = vec![42_u8, 128, 250].repeat(4 * 4);
+        let dst = resize_rgb_bilinear(&src, 4, 4, 6, 6);
+        assert_eq!(dst.len(), 6 * 6 * 3);
+        assert_eq!(&dst[0..3], &[42, 128, 250]);
+        assert_eq!(&dst[dst.len() - 3..], &[42, 128, 250]);
+    }
+
+    #[test]
+    fn rgb_to_nchw_f32_splits_channels_and_normalizes() {
+        let rgb = [255_u8, 0, 128, 0, 255, 0];
+        let nchw = rgb_to_nchw_f32(&rgb, 2, 1);
+        assert_eq!(nchw.len(), 6);
+        assert!((nchw[0] - 1.0).abs() < 1e-5);
+        assert!((nchw[1] - 0.0).abs() < 1e-5);
+        assert!((nchw[2] - 0.0).abs() < 1e-5);
+        assert!((nchw[3] - 1.0).abs() < 1e-5);
+        assert!((nchw[4] - (128.0 / 255.0)).abs() < 1e-5);
+        assert!((nchw[5] - 0.0).abs() < 1e-5);
     }
 }
