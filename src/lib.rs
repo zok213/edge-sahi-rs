@@ -4,12 +4,14 @@
 #![forbid(unsafe_code)]
 
 pub mod backend;
+pub mod batch;
 pub mod decode;
 pub mod fusion;
 pub mod preprocess;
 pub mod tiler;
 
 pub use backend::{MockNpuBackend, NpuBackend, SahiEngine};
+pub use batch::{TileBatch, schedule_batches};
 pub use decode::{BBox, Detection, decode_yolo_standard, decode_yolo26_end2end};
 pub use fusion::{class_aware_nms, weighted_boxes_fusion};
 pub use preprocess::{resize_rgb_bilinear, rgb_to_nchw_f32};
@@ -202,5 +204,40 @@ mod tests {
         assert!((nchw[3] - 1.0).abs() < 1e-5);
         assert!((nchw[4] - (128.0 / 255.0)).abs() < 1e-5);
         assert!((nchw[5] - 0.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn schedule_batches_splits_and_tracks_tail_padding() {
+        let cfg = TileConfig {
+            frame_width: 1280,
+            frame_height: 720,
+            tile_width: 640,
+            tile_height: 640,
+            overlap_ratio: 0.25,
+        };
+        let tiles = plan_tiles(&cfg);
+        let batches = schedule_batches(&tiles, 4);
+        assert!(!batches.is_empty());
+        assert_eq!(
+            batches.iter().map(|b| b.tiles.len()).sum::<usize>(),
+            tiles.len()
+        );
+        for b in &batches[..batches.len() - 1] {
+            assert_eq!(b.padded_count, 0);
+        }
+        let expected_pad = (4 - (tiles.len() % 4)) % 4;
+        assert_eq!(batches[batches.len() - 1].padded_count, expected_pad);
+    }
+
+    #[test]
+    fn schedule_batches_handles_zero_batch_safely() {
+        let tile = TileRect {
+            x: 0,
+            y: 0,
+            width: 640,
+            height: 640,
+        };
+        assert!(schedule_batches(&[tile], 0).is_empty());
+        assert!(schedule_batches(&[], 4).is_empty());
     }
 }
