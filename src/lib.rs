@@ -17,7 +17,10 @@ pub use decode::{BBox, Detection, decode_yolo_standard, decode_yolo26_end2end};
 pub use fusion::{class_aware_nms, weighted_boxes_fusion};
 pub use metrics::{EvalSummary, evaluate_detections};
 pub use preprocess::{resize_rgb_bilinear, rgb_to_nchw_f32};
-pub use tiler::{TileConfig, TileRect, altitude_adaptive_tile_size, crop_rgb_tile, plan_tiles};
+pub use tiler::{
+    TileConfig, TileRect, altitude_adaptive_tile_size, crop_rgb_tile, crop_rgb_tile_into,
+    plan_tiles,
+};
 
 #[cfg(test)]
 mod tests {
@@ -320,5 +323,238 @@ mod tests {
         assert_eq!(summary.true_positives, 0);
         assert_eq!(summary.false_positives, 1);
         assert_eq!(summary.false_negatives, 1);
+    }
+
+    #[test]
+    fn decoders_reject_non_finite_boxes_and_zero_tiles() {
+        let valid_tile = TileRect {
+            x: 0,
+            y: 0,
+            width: 640,
+            height: 640,
+        };
+        let scaled_tile = TileRect {
+            x: 0,
+            y: 0,
+            width: 1280,
+            height: 1280,
+        };
+        let zero_tile = TileRect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 640,
+        };
+
+        let valid_e2e = [10.0, 20.0, 110.0, 220.0, 0.95, 0.0];
+        assert_eq!(
+            decode_yolo26_end2end(&valid_e2e, 1, (640, 640), valid_tile, 0.5).len(),
+            1
+        );
+        assert!(decode_yolo26_end2end(&valid_e2e, 1, (640, 640), zero_tile, 0.5).is_empty());
+        assert!(decode_yolo26_end2end(&valid_e2e, 1, (640, 640), valid_tile, f32::NAN).is_empty());
+
+        let overflow_e2e = [0.0, 0.0, f32::MAX, 100.0, 0.95, 0.0];
+        assert!(decode_yolo26_end2end(&overflow_e2e, 1, (640, 640), scaled_tile, 0.5).is_empty());
+
+        let bad_e2e = [
+            0.0,
+            0.0,
+            f32::INFINITY,
+            100.0,
+            0.95,
+            0.0,
+            f32::NAN,
+            10.0,
+            50.0,
+            50.0,
+            0.95,
+            0.0,
+        ];
+        assert!(decode_yolo26_end2end(&bad_e2e, 2, (640, 640), valid_tile, 0.5).is_empty());
+
+        // [5, 1] channel-major valid tensor
+        let valid_std = [100.0, 100.0, 20.0, 20.0, 0.95];
+        assert_eq!(
+            decode_yolo_standard(&valid_std, 1, 1, (640, 640), valid_tile, 0.5).len(),
+            1
+        );
+        assert!(decode_yolo_standard(&valid_std, 1, 1, (640, 640), zero_tile, 0.5).is_empty());
+        assert!(
+            decode_yolo_standard(&valid_std, 1, 1, (640, 640), valid_tile, f32::NAN).is_empty()
+        );
+
+        let overflow_std = [100.0, 100.0, f32::MAX, 20.0, 0.95];
+        assert!(decode_yolo_standard(&overflow_std, 1, 1, (640, 640), scaled_tile, 0.5).is_empty());
+
+        let bad_std = [100.0, 100.0, f32::INFINITY, 20.0, 0.95];
+        assert!(decode_yolo_standard(&bad_std, 1, 1, (640, 640), valid_tile, 0.5).is_empty());
+    }
+
+    #[test]
+    fn wbf_and_nms_handle_zero_weights_and_non_finite_inputs() {
+        let a = Detection {
+            bbox: BBox {
+                x1: 10.0,
+                y1: 20.0,
+                x2: 50.0,
+                y2: 60.0,
+            },
+            score: 0.0,
+            class_id: 0,
+        };
+        let b = Detection {
+            bbox: BBox {
+                x1: 12.0,
+                y1: 22.0,
+                x2: 52.0,
+                y2: 62.0,
+            },
+            score: 0.0,
+            class_id: 0,
+        };
+        let bad_box = Detection {
+            bbox: BBox {
+                x1: 0.0,
+                y1: 0.0,
+                x2: f32::INFINITY,
+                y2: 50.0,
+            },
+            score: 0.99,
+            class_id: 0,
+        };
+        let bad_score = Detection {
+            bbox: BBox {
+                x1: 10.0,
+                y1: 20.0,
+                x2: 50.0,
+                y2: 60.0,
+            },
+            score: f32::NAN,
+            class_id: 0,
+        };
+
+        let fused = weighted_boxes_fusion(&[a, b, bad_box, bad_score], 0.5, 0.0);
+        assert_eq!(fused.len(), 1);
+        assert!((fused[0].bbox.x1 - 11.0).abs() < 1e-4);
+        assert!((fused[0].bbox.y1 - 21.0).abs() < 1e-4);
+        assert!((fused[0].bbox.x2 - 51.0).abs() < 1e-4);
+        assert!((fused[0].bbox.y2 - 61.0).abs() < 1e-4);
+
+        // Non-finite iou_threshold / skip_box_threshold fall back cleanly.
+        let fused_nan = weighted_boxes_fusion(&[a, b], f32::NAN, f32::NAN);
+        assert_eq!(fused_nan.len(), 1);
+
+        let nms = class_aware_nms(&[a, b, bad_box, bad_score], f32::NAN);
+        assert_eq!(nms.len(), 1);
+        assert!(nms[0].bbox.is_finite());
+    }
+
+    #[test]
+    fn crop_rgb_tile_into_reuses_scratch_buffer() {
+        // 4x4 RGB frame where each pixel (x, y) has RGB = (x, y, x + y).
+        let mut frame = Vec::with_capacity(4 * 4 * 3);
+        for y in 0_u8..4 {
+            for x in 0_u8..4 {
+                frame.extend_from_slice(&[x, y, x + y]);
+            }
+        }
+        let mut scratch = Vec::with_capacity(64);
+        let initial_cap = scratch.capacity();
+        assert!(crop_rgb_tile_into(
+            &frame,
+            4,
+            4,
+            TileRect {
+                x: 1,
+                y: 2,
+                width: 2,
+                height: 2,
+            },
+            &mut scratch
+        ));
+        assert_eq!(
+            scratch,
+            vec![
+                1, 2, 3, 2, 2, 4, // row y=2, x=1..2
+                1, 3, 4, 2, 3, 5, // row y=3, x=1..2
+            ]
+        );
+        assert_eq!(scratch.capacity(), initial_cap);
+        assert!(!crop_rgb_tile_into(
+            &frame,
+            4,
+            4,
+            TileRect {
+                x: 3,
+                y: 0,
+                width: 2,
+                height: 2,
+            },
+            &mut scratch
+        ));
+        assert!(scratch.is_empty());
+    }
+
+    #[test]
+    fn sahi_engine_run_frame_with_global_records_global_and_short_frames() {
+        struct RecordingBackend {
+            calls: Vec<(TileRect, Vec<u8>)>,
+        }
+
+        impl NpuBackend for RecordingBackend {
+            fn name(&self) -> &'static str {
+                "recording"
+            }
+
+            fn input_size(&self) -> (u32, u32) {
+                (4, 4)
+            }
+
+            fn infer_tile(&mut self, tile_rgb: &[u8], tile: TileRect) -> Vec<Detection> {
+                self.calls.push((tile, tile_rgb.to_vec()));
+                vec![Detection {
+                    bbox: BBox {
+                        x1: tile.x as f32,
+                        y1: tile.y as f32,
+                        x2: (tile.x + tile.width) as f32,
+                        y2: (tile.y + tile.height) as f32,
+                    },
+                    score: 0.9,
+                    class_id: 0,
+                }]
+            }
+        }
+
+        let cfg = TileConfig {
+            frame_width: 8,
+            frame_height: 6,
+            tile_width: 4,
+            tile_height: 4,
+            overlap_ratio: 0.0,
+        };
+        let frame = [42_u8, 84, 126].repeat(8 * 6);
+        let mut engine = SahiEngine::new(RecordingBackend { calls: Vec::new() });
+        let (fused, total_passes) = engine.run_frame_with_global(&frame, &cfg, true, 0.5);
+        assert_eq!(total_passes, 5); // 1 global pass + 4 (2x2) tile passes
+        assert_eq!(engine.backend.calls.len(), 5);
+        assert_eq!(
+            engine.backend.calls[0].0,
+            TileRect {
+                x: 0,
+                y: 0,
+                width: 8,
+                height: 6,
+            }
+        );
+        assert_eq!(engine.backend.calls[0].1, [42_u8, 84, 126].repeat(4 * 4));
+        assert!(!fused.is_empty());
+
+        // Short frame buffer must report 0 passes instead of planned tile count.
+        let mut short_engine = SahiEngine::new(RecordingBackend { calls: Vec::new() });
+        let (short_det, short_passes) = short_engine.run_frame(&[1_u8; 10], &cfg, true, 0.5);
+        assert!(short_det.is_empty());
+        assert_eq!(short_passes, 0);
+        assert!(short_engine.backend.calls.is_empty());
     }
 }

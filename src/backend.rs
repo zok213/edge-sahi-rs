@@ -2,7 +2,8 @@
 
 use crate::decode::{BBox, Detection};
 use crate::fusion::{class_aware_nms, weighted_boxes_fusion};
-use crate::tiler::{TileConfig, TileRect, crop_rgb_tile, plan_tiles};
+use crate::preprocess::resize_rgb_bilinear;
+use crate::tiler::{TileConfig, TileRect, crop_rgb_tile_into, plan_tiles};
 
 /// Hardware-agnostic interface implemented by Edge NPU runtimes such as HailoRT (`hailort-sys`),
 /// Qualcomm QNN (`ort` QNN EP), Rockchip RKNN (`rknpu2-rs`), or NVIDIA TensorRT.
@@ -88,14 +89,60 @@ impl<B: NpuBackend> SahiEngine<B> {
         use_wbf: bool,
         iou_threshold: f32,
     ) -> (Vec<Detection>, usize) {
+        self.run_frame_internal(frame_rgb, cfg, use_wbf, iou_threshold, false)
+    }
+
+    /// Runs a downsampled full-frame pass plus tiled inference over `frame_rgb` (`H x W x 3`)
+    /// and fuses multi-scale detections together.
+    pub fn run_frame_with_global(
+        &mut self,
+        frame_rgb: &[u8],
+        cfg: &TileConfig,
+        use_wbf: bool,
+        iou_threshold: f32,
+    ) -> (Vec<Detection>, usize) {
+        self.run_frame_internal(frame_rgb, cfg, use_wbf, iou_threshold, true)
+    }
+
+    fn run_frame_internal(
+        &mut self,
+        frame_rgb: &[u8],
+        cfg: &TileConfig,
+        use_wbf: bool,
+        iou_threshold: f32,
+        include_global: bool,
+    ) -> (Vec<Detection>, usize) {
         let tiles = plan_tiles(cfg);
-        let tile_count = tiles.len();
+        let mut inference_passes = 0_usize;
         let mut all_detections = Vec::new();
+        let mut scratch = Vec::new();
+
+        if include_global && !tiles.is_empty() {
+            let (in_w, in_h) = self.backend.input_size();
+            let global_rgb =
+                resize_rgb_bilinear(frame_rgb, cfg.frame_width, cfg.frame_height, in_w, in_h);
+            if !global_rgb.is_empty() {
+                let full_tile = TileRect {
+                    x: 0,
+                    y: 0,
+                    width: cfg.frame_width,
+                    height: cfg.frame_height,
+                };
+                all_detections.extend(self.backend.infer_tile(&global_rgb, full_tile));
+                inference_passes = inference_passes.saturating_add(1);
+            }
+        }
 
         for tile in tiles {
-            let crop = crop_rgb_tile(frame_rgb, cfg.frame_width, cfg.frame_height, tile);
-            if !crop.is_empty() {
-                all_detections.extend(self.backend.infer_tile(&crop, tile));
+            if crop_rgb_tile_into(
+                frame_rgb,
+                cfg.frame_width,
+                cfg.frame_height,
+                tile,
+                &mut scratch,
+            ) {
+                all_detections.extend(self.backend.infer_tile(&scratch, tile));
+                inference_passes = inference_passes.saturating_add(1);
             }
         }
 
@@ -104,6 +151,6 @@ impl<B: NpuBackend> SahiEngine<B> {
         } else {
             class_aware_nms(&all_detections, iou_threshold)
         };
-        (fused, tile_count)
+        (fused, inference_passes)
     }
 }
