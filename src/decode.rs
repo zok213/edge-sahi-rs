@@ -54,7 +54,13 @@ pub fn decode_yolo26_end2end(
     tile: TileRect,
     conf_threshold: f32,
 ) -> Vec<Detection> {
-    if input_size.0 == 0 || input_size.1 == 0 || flat_nx6.len() < num_rows.saturating_mul(6) {
+    if tile.width == 0
+        || tile.height == 0
+        || input_size.0 == 0
+        || input_size.1 == 0
+        || !conf_threshold.is_finite()
+        || flat_nx6.len() < num_rows.saturating_mul(6)
+    {
         return Vec::new();
     }
 
@@ -66,7 +72,15 @@ pub fn decode_yolo26_end2end(
     let mut out = Vec::new();
     for &row in flat_nx6.as_chunks::<6>().0.iter().take(num_rows) {
         let [x1, y1, x2, y2, score, cls_f] = row;
-        if !score.is_finite() || score < conf_threshold || !cls_f.is_finite() || cls_f < 0.0 {
+        if !x1.is_finite()
+            || !y1.is_finite()
+            || !x2.is_finite()
+            || !y2.is_finite()
+            || !score.is_finite()
+            || score < conf_threshold
+            || !cls_f.is_finite()
+            || cls_f < 0.0
+        {
             continue;
         }
         let bbox = BBox {
@@ -101,8 +115,11 @@ pub fn decode_yolo_standard(
     let channels = 4_usize.saturating_add(num_classes);
     if num_classes == 0
         || num_anchors == 0
+        || tile.width == 0
+        || tile.height == 0
         || input_size.0 == 0
         || input_size.1 == 0
+        || !conf_threshold.is_finite()
         || flat_cxn.len() < channels.saturating_mul(num_anchors)
     {
         return Vec::new();
@@ -128,10 +145,17 @@ pub fn decode_yolo_standard(
             continue;
         }
 
-        let xc = flat_cxn[a] * sx;
-        let yc = flat_cxn[num_anchors + a] * sy;
-        let w = flat_cxn[2 * num_anchors + a] * sx;
-        let h = flat_cxn[3 * num_anchors + a] * sy;
+        let raw_xc = flat_cxn[a];
+        let raw_yc = flat_cxn[num_anchors + a];
+        let raw_w = flat_cxn[2 * num_anchors + a];
+        let raw_h = flat_cxn[3 * num_anchors + a];
+        if !raw_xc.is_finite() || !raw_yc.is_finite() || !raw_w.is_finite() || !raw_h.is_finite() {
+            continue;
+        }
+        let xc = raw_xc * sx;
+        let yc = raw_yc * sy;
+        let w = raw_w * sx;
+        let h = raw_h * sy;
         let bbox = BBox {
             x1: ox + xc - w * 0.5,
             y1: oy + yc - h * 0.5,

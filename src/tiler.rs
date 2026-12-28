@@ -111,16 +111,18 @@ fn axis_starts(frame_len: u32, tile_len: u32, overlap: f32) -> Vec<u32> {
     starts
 }
 
-/// Copies a rectangular RGB sub-image (`H x W x 3`, packed `u8`) out of `frame_rgb`.
+/// Copies a rectangular RGB sub-image (`H x W x 3`, packed `u8`) out of `frame_rgb` into `out`,
+/// reusing `out`'s existing heap capacity across tiles.
 ///
-/// Returns an empty vector if `frame_rgb` is shorter than required or `tile` lies outside bounds.
-#[must_use]
-pub fn crop_rgb_tile(
+/// Clears `out` and returns `false` if `frame_rgb` is shorter than required or `tile` lies outside bounds.
+pub fn crop_rgb_tile_into(
     frame_rgb: &[u8],
     frame_width: u32,
     frame_height: u32,
     tile: TileRect,
-) -> Vec<u8> {
+    out: &mut Vec<u8>,
+) -> bool {
+    out.clear();
     let channels = 3_usize;
     let fw = frame_width as usize;
     let fh = frame_height as usize;
@@ -131,17 +133,31 @@ pub fn crop_rgb_tile(
         || tile.x.saturating_add(tile.width) > frame_width
         || tile.y.saturating_add(tile.height) > frame_height
     {
-        return Vec::new();
+        return false;
     }
 
     let row_bytes = (tile.width as usize) * channels;
-    let mut out = vec![0_u8; row_bytes * (tile.height as usize)];
+    let total_bytes = row_bytes.saturating_mul(tile.height as usize);
+    out.reserve(total_bytes);
     for dy in 0..(tile.height as usize) {
         let src_row = (tile.y as usize) + dy;
         let src_start = (src_row * fw + (tile.x as usize)) * channels;
-        let dst_start = dy * row_bytes;
-        out[dst_start..dst_start + row_bytes]
-            .copy_from_slice(&frame_rgb[src_start..src_start + row_bytes]);
+        out.extend_from_slice(&frame_rgb[src_start..src_start + row_bytes]);
     }
+    true
+}
+
+/// Copies a rectangular RGB sub-image (`H x W x 3`, packed `u8`) out of `frame_rgb`.
+///
+/// Returns an empty vector if `frame_rgb` is shorter than required or `tile` lies outside bounds.
+#[must_use]
+pub fn crop_rgb_tile(
+    frame_rgb: &[u8],
+    frame_width: u32,
+    frame_height: u32,
+    tile: TileRect,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = crop_rgb_tile_into(frame_rgb, frame_width, frame_height, tile, &mut out);
     out
 }

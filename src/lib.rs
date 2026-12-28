@@ -17,7 +17,10 @@ pub use decode::{BBox, Detection, decode_yolo_standard, decode_yolo26_end2end};
 pub use fusion::{class_aware_nms, weighted_boxes_fusion};
 pub use metrics::{EvalSummary, evaluate_detections};
 pub use preprocess::{resize_rgb_bilinear, rgb_to_nchw_f32};
-pub use tiler::{TileConfig, TileRect, altitude_adaptive_tile_size, crop_rgb_tile, plan_tiles};
+pub use tiler::{
+    TileConfig, TileRect, altitude_adaptive_tile_size, crop_rgb_tile, crop_rgb_tile_into,
+    plan_tiles,
+};
 
 #[cfg(test)]
 mod tests {
@@ -320,5 +323,129 @@ mod tests {
         assert_eq!(summary.true_positives, 0);
         assert_eq!(summary.false_positives, 1);
         assert_eq!(summary.false_negatives, 1);
+    }
+
+    #[test]
+    fn decoders_reject_non_finite_boxes_and_zero_tiles() {
+        let valid_tile = TileRect {
+            x: 0,
+            y: 0,
+            width: 640,
+            height: 640,
+        };
+        let zero_tile = TileRect {
+            x: 0,
+            y: 0,
+            width: 0,
+            height: 640,
+        };
+        let flat_e2e = [
+            0.0,
+            0.0,
+            f32::INFINITY,
+            100.0,
+            0.95,
+            0.0, // Inf x2
+            f32::NAN,
+            10.0,
+            50.0,
+            50.0,
+            0.95,
+            0.0, // NaN x1
+        ];
+        assert!(decode_yolo26_end2end(&flat_e2e, 2, (640, 640), valid_tile, 0.5).is_empty());
+        assert!(decode_yolo26_end2end(&flat_e2e, 2, (640, 640), zero_tile, 0.5).is_empty());
+        assert!(decode_yolo26_end2end(&flat_e2e, 2, (640, 640), valid_tile, f32::NAN).is_empty());
+
+        // [5, 1] channel-major with Inf width
+        let flat_std = [100.0, 100.0, f32::INFINITY, 20.0, 0.95];
+        assert!(decode_yolo_standard(&flat_std, 1, 1, (640, 640), valid_tile, 0.5).is_empty());
+        assert!(decode_yolo_standard(&flat_std, 1, 1, (640, 640), zero_tile, 0.5).is_empty());
+    }
+
+    #[test]
+    fn wbf_zero_weight_cluster_falls_back_to_arithmetic_mean() {
+        let a = Detection {
+            bbox: BBox {
+                x1: 10.0,
+                y1: 20.0,
+                x2: 50.0,
+                y2: 60.0,
+            },
+            score: 0.0,
+            class_id: 0,
+        };
+        let b = Detection {
+            bbox: BBox {
+                x1: 12.0,
+                y1: 22.0,
+                x2: 52.0,
+                y2: 62.0,
+            },
+            score: 0.0,
+            class_id: 0,
+        };
+        let fused = weighted_boxes_fusion(&[a, b], 0.5, 0.0);
+        assert_eq!(fused.len(), 1);
+        assert!((fused[0].bbox.x1 - 11.0).abs() < 1e-4);
+        assert!((fused[0].bbox.y1 - 21.0).abs() < 1e-4);
+        assert!((fused[0].bbox.x2 - 51.0).abs() < 1e-4);
+        assert!((fused[0].bbox.y2 - 61.0).abs() < 1e-4);
+
+        let nms = class_aware_nms(&[a, b], f32::NAN);
+        assert_eq!(nms.len(), 1);
+    }
+
+    #[test]
+    fn crop_rgb_tile_into_reuses_scratch_buffer() {
+        let frame = vec![7_u8; 4 * 4 * 3];
+        let mut scratch = Vec::with_capacity(64);
+        let initial_cap = scratch.capacity();
+        assert!(crop_rgb_tile_into(
+            &frame,
+            4,
+            4,
+            TileRect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 2,
+            },
+            &mut scratch
+        ));
+        assert_eq!(scratch.len(), 12);
+        assert_eq!(scratch.capacity(), initial_cap);
+        assert!(!crop_rgb_tile_into(
+            &frame,
+            4,
+            4,
+            TileRect {
+                x: 3,
+                y: 0,
+                width: 2,
+                height: 2,
+            },
+            &mut scratch
+        ));
+        assert!(scratch.is_empty());
+    }
+
+    #[test]
+    fn sahi_engine_run_frame_with_global_adds_full_frame_pass() {
+        let cfg = TileConfig {
+            frame_width: 1280,
+            frame_height: 720,
+            tile_width: 640,
+            tile_height: 640,
+            overlap_ratio: 0.25,
+        };
+        let frame = vec![99_u8; (cfg.frame_width * cfg.frame_height * 3) as usize];
+        let mut engine_tiles = SahiEngine::new(MockNpuBackend::new((640, 640)));
+        let (_, tile_only_passes) = engine_tiles.run_frame(&frame, &cfg, true, 0.5);
+
+        let mut engine_global = SahiEngine::new(MockNpuBackend::new((640, 640)));
+        let (fused, total_passes) = engine_global.run_frame_with_global(&frame, &cfg, true, 0.5);
+        assert_eq!(total_passes, tile_only_passes + 1);
+        assert!(!fused.is_empty());
     }
 }

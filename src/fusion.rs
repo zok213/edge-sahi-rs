@@ -5,14 +5,23 @@ use crate::decode::{BBox, Detection};
 /// Performs class-aware greedy Non-Maximum Suppression sorted by descending confidence.
 #[must_use]
 pub fn class_aware_nms(detections: &[Detection], iou_threshold: f32) -> Vec<Detection> {
-    let mut sorted = detections.to_vec();
+    let threshold = if iou_threshold.is_finite() {
+        iou_threshold
+    } else {
+        0.5
+    };
+    let mut sorted: Vec<Detection> = detections
+        .iter()
+        .copied()
+        .filter(|d| d.score.is_finite())
+        .collect();
     sorted.sort_unstable_by(|a, b| b.score.total_cmp(&a.score));
 
     let mut kept: Vec<Detection> = Vec::with_capacity(sorted.len());
     for candidate in sorted {
-        let suppressed = kept.iter().any(|k| {
-            k.class_id == candidate.class_id && k.bbox.iou(&candidate.bbox) >= iou_threshold
-        });
+        let suppressed = kept
+            .iter()
+            .any(|k| k.class_id == candidate.class_id && k.bbox.iou(&candidate.bbox) >= threshold);
         if !suppressed {
             kept.push(candidate);
         }
@@ -30,10 +39,20 @@ pub fn weighted_boxes_fusion(
     iou_threshold: f32,
     skip_box_threshold: f32,
 ) -> Vec<Detection> {
+    let iou_thresh = if iou_threshold.is_finite() {
+        iou_threshold
+    } else {
+        0.5
+    };
+    let skip_thresh = if skip_box_threshold.is_finite() {
+        skip_box_threshold
+    } else {
+        0.0
+    };
     let mut sorted: Vec<Detection> = detections
         .iter()
         .copied()
-        .filter(|d| d.score.is_finite() && d.score >= skip_box_threshold)
+        .filter(|d| d.score.is_finite() && d.score >= skip_thresh)
         .collect();
     sorted.sort_unstable_by(|a, b| b.score.total_cmp(&a.score));
 
@@ -42,7 +61,7 @@ pub fn weighted_boxes_fusion(
 
     for det in sorted {
         let mut best_idx: Option<usize> = None;
-        let mut best_iou = iou_threshold;
+        let mut best_iou = iou_thresh;
 
         for (i, rep) in fused.iter().enumerate() {
             if rep.class_id != det.class_id {
@@ -77,27 +96,45 @@ fn recompute_cluster(members: &[Detection]) -> Detection {
     let mut max_score = 0.0_f32;
 
     for m in members {
-        weight_sum += m.score;
-        x1 += m.bbox.x1 * m.score;
-        y1 += m.bbox.y1 * m.score;
-        x2 += m.bbox.x2 * m.score;
-        y2 += m.bbox.y2 * m.score;
+        let w = m.score.max(0.0);
+        weight_sum += w;
+        x1 += m.bbox.x1 * w;
+        y1 += m.bbox.y1 * w;
+        x2 += m.bbox.x2 * w;
+        y2 += m.bbox.y2 * w;
         if m.score > max_score {
             max_score = m.score;
         }
     }
 
-    let inv = if weight_sum > 0.0 {
-        1.0 / weight_sum
-    } else {
-        1.0
-    };
+    if weight_sum > 0.0 {
+        let inv = 1.0 / weight_sum;
+        return Detection {
+            bbox: BBox {
+                x1: x1 * inv,
+                y1: y1 * inv,
+                x2: x2 * inv,
+                y2: y2 * inv,
+            },
+            score: max_score,
+            class_id: members[0].class_id,
+        };
+    }
+
+    let inv_len = 1.0 / (members.len().max(1) as f32);
+    let (mut ux1, mut uy1, mut ux2, mut uy2) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+    for m in members {
+        ux1 += m.bbox.x1;
+        uy1 += m.bbox.y1;
+        ux2 += m.bbox.x2;
+        uy2 += m.bbox.y2;
+    }
     Detection {
         bbox: BBox {
-            x1: x1 * inv,
-            y1: y1 * inv,
-            x2: x2 * inv,
-            y2: y2 * inv,
+            x1: ux1 * inv_len,
+            y1: uy1 * inv_len,
+            x2: ux2 * inv_len,
+            y2: uy2 * inv_len,
         },
         score: max_score,
         class_id: members[0].class_id,
