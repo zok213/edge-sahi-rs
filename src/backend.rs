@@ -113,7 +113,7 @@ impl<B: NpuBackend> SahiEngine<B> {
         include_global: bool,
     ) -> (Vec<Detection>, usize) {
         let tiles = plan_tiles(cfg);
-        let mut inference_passes = tiles.len();
+        let mut inference_passes = 0_usize;
         let mut all_detections = Vec::new();
         let mut scratch = Vec::new();
 
@@ -142,6 +142,7 @@ impl<B: NpuBackend> SahiEngine<B> {
                 &mut scratch,
             ) {
                 all_detections.extend(self.backend.infer_tile(&scratch, tile));
+                inference_passes = inference_passes.saturating_add(1);
             }
         }
 

@@ -16,6 +16,12 @@ pub struct BBox {
 }
 
 impl BBox {
+    /// Returns `true` when all four coordinates are finite numbers.
+    #[must_use]
+    pub fn is_finite(&self) -> bool {
+        self.x1.is_finite() && self.y1.is_finite() && self.x2.is_finite() && self.y2.is_finite()
+    }
+
     /// Non-negative box area in square pixels.
     #[must_use]
     pub fn area(&self) -> f32 {
@@ -89,7 +95,7 @@ pub fn decode_yolo26_end2end(
             x2: ox + x2 * sx,
             y2: oy + y2 * sy,
         };
-        if bbox.area() <= 0.0 {
+        if !bbox.is_finite() || bbox.area() <= 0.0 {
             continue;
         }
         out.push(Detection {
@@ -162,7 +168,7 @@ pub fn decode_yolo_standard(
             x2: ox + xc + w * 0.5,
             y2: oy + yc + h * 0.5,
         };
-        if bbox.area() <= 0.0 {
+        if !bbox.is_finite() || bbox.area() <= 0.0 {
             continue;
         }
         out.push(Detection {

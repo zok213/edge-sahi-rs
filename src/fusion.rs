@@ -13,7 +13,7 @@ pub fn class_aware_nms(detections: &[Detection], iou_threshold: f32) -> Vec<Dete
     let mut sorted: Vec<Detection> = detections
         .iter()
         .copied()
-        .filter(|d| d.score.is_finite())
+        .filter(|d| d.score.is_finite() && d.bbox.is_finite())
         .collect();
     sorted.sort_unstable_by(|a, b| b.score.total_cmp(&a.score));
 
@@ -52,7 +52,7 @@ pub fn weighted_boxes_fusion(
     let mut sorted: Vec<Detection> = detections
         .iter()
         .copied()
-        .filter(|d| d.score.is_finite() && d.score >= skip_thresh)
+        .filter(|d| d.score.is_finite() && d.bbox.is_finite() && d.score >= skip_thresh)
         .collect();
     sorted.sort_unstable_by(|a, b| b.score.total_cmp(&a.score));
 
