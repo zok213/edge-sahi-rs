@@ -1,6 +1,8 @@
 # edge-sahi-rs
 
 [![CI](https://github.com/zok213/edge-sahi-rs/actions/workflows/ci.yml/badge.svg)](https://github.com/zok213/edge-sahi-rs/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/edge-sahi-rs.svg)](https://crates.io/crates/edge-sahi-rs)
+[![docs.rs](https://docs.rs/edge-sahi-rs/badge.svg)](https://docs.rs/edge-sahi-rs)
 ![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)
 
 Zero-dependency, `#![forbid(unsafe_code)]` **Rust** implementation of **Slicing-Aided Hyper Inference (SAHI)**, altitude-adaptive tiling, preprocessing, batch scheduling, YOLO26/YOLOv8 decoding, **Weighted Boxes Fusion (WBF)**, and evaluation metrics for fixed-tensor Edge NPUs (`Hailo-8/8L`, `Qualcomm QNN`, `Rockchip RKNN`, and `NVIDIA Jetson`).
