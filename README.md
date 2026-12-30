@@ -5,6 +5,23 @@
 
 Zero-dependency, `#![forbid(unsafe_code)]` **Rust** implementation of **Slicing-Aided Hyper Inference (SAHI)**, altitude-adaptive tiling, preprocessing, batch scheduling, YOLO26/YOLOv8 decoding, **Weighted Boxes Fusion (WBF)**, and evaluation metrics for fixed-tensor Edge NPUs (`Hailo-8/8L`, `Qualcomm QNN`, `Rockchip RKNN`, and `NVIDIA Jetson`).
 
+## Benchmarks (`Release`, tile + mock NPU + fuse)
+Measured with `1` warmup + `9` timed runs per config on Windows `x86_64` (plus `ubuntu-latest` CI `4K` reference):
+
+| Frame | Config | Tiles | Fusion | Median | Min |
+| :--- | :--- | :---: | :---: | :---: | :---: |
+| `1920×1080` | `640×640`, overlap `0.20` | `8` | `WBF` (`8` dets) | **`1.48 ms`** | `0.84 ms` |
+| `2560×1440` | `640×640`, overlap `0.20` | `15` | `WBF` (`15` dets) | **`2.19 ms`** | `1.59 ms` |
+| `3840×2160` (4K) | `640×640`, overlap `0.20` | `32` | `WBF` (`32` dets) | **`5.13 ms`** | `4.03 ms` |
+| `3840×2160` (4K UAV `90m`) | `320×320`, overlap `0.20` | `135` | `NMS` (`135` dets) | **`3.48 ms`** | `2.69 ms` |
+| `3840×2160` (`ubuntu-latest` CI) | `640×640`, overlap `0.20` | `32` | `WBF` (`32` dets) | **`4.50 ms`** | — |
+
+## Quickstart
+```bash
+cargo add edge-sahi-rs
+cargo run --release -- --frame 3840x2160 --tile 640 --overlap 0.2
+```
+
 ## Why?
 Python SAHI adds heavy CPU/GIL overhead and NumPy copies on high-resolution `4K` UAV and CCTV streams feeding fixed-shape NPU tensors (e.g., `640×640`). `edge-sahi-rs` keeps tiling, preprocessing, scheduling, projection, fusion, and evaluation strictly in zero-dependency safe Rust behind a tiny `NpuBackend` trait. See [`ARCHITECTURE.md`](ARCHITECTURE.md) for module boundaries.
 
