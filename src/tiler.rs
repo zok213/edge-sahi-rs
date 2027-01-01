@@ -39,8 +39,8 @@ pub fn altitude_adaptive_tile_size(
     min_tile: u32,
     max_tile: u32,
 ) -> u32 {
-    let lo = min_tile.max(32);
-    let hi = max_tile.max(lo);
+    let lo = min_tile.max(32).div_ceil(32).saturating_mul(32);
+    let hi = ((max_tile / 32) * 32).max(lo);
     let scale = if !altitude_meters.is_finite() || altitude_meters <= 0.0 {
         1.0
     } else {

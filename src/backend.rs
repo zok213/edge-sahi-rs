@@ -2,7 +2,7 @@
 
 use crate::decode::{BBox, Detection};
 use crate::fusion::{class_aware_nms, weighted_boxes_fusion};
-use crate::preprocess::resize_rgb_bilinear;
+use crate::preprocess::resize_rgb_bilinear_into;
 use crate::tiler::{TileConfig, TileRect, crop_rgb_tile_into, plan_tiles};
 
 /// Hardware-agnostic interface implemented by Edge NPU runtimes such as HailoRT (`hailort-sys`),
@@ -112,36 +112,60 @@ impl<B: NpuBackend> SahiEngine<B> {
         iou_threshold: f32,
         include_global: bool,
     ) -> (Vec<Detection>, usize) {
+        let (in_w, in_h) = self.backend.input_size();
+        if in_w == 0 || in_h == 0 {
+            return (Vec::new(), 0);
+        }
+
         let tiles = plan_tiles(cfg);
         let mut inference_passes = 0_usize;
         let mut all_detections = Vec::new();
-        let mut scratch = Vec::new();
+        let mut crop_scratch = Vec::new();
+        let mut resize_scratch = Vec::new();
 
         if include_global && !tiles.is_empty() {
-            let (in_w, in_h) = self.backend.input_size();
-            let global_rgb =
-                resize_rgb_bilinear(frame_rgb, cfg.frame_width, cfg.frame_height, in_w, in_h);
-            if !global_rgb.is_empty() {
+            let resized = resize_rgb_bilinear_into(
+                frame_rgb,
+                cfg.frame_width,
+                cfg.frame_height,
+                in_w,
+                in_h,
+                &mut resize_scratch,
+            );
+            if resized {
                 let full_tile = TileRect {
                     x: 0,
                     y: 0,
                     width: cfg.frame_width,
                     height: cfg.frame_height,
                 };
-                all_detections.extend(self.backend.infer_tile(&global_rgb, full_tile));
+                all_detections.extend(self.backend.infer_tile(&resize_scratch, full_tile));
                 inference_passes = inference_passes.saturating_add(1);
             }
         }
 
         for tile in tiles {
-            if crop_rgb_tile_into(
+            if !crop_rgb_tile_into(
                 frame_rgb,
                 cfg.frame_width,
                 cfg.frame_height,
                 tile,
-                &mut scratch,
+                &mut crop_scratch,
             ) {
-                all_detections.extend(self.backend.infer_tile(&scratch, tile));
+                continue;
+            }
+            if tile.width == in_w && tile.height == in_h {
+                all_detections.extend(self.backend.infer_tile(&crop_scratch, tile));
+                inference_passes = inference_passes.saturating_add(1);
+            } else if resize_rgb_bilinear_into(
+                &crop_scratch,
+                tile.width,
+                tile.height,
+                in_w,
+                in_h,
+                &mut resize_scratch,
+            ) {
+                all_detections.extend(self.backend.infer_tile(&resize_scratch, tile));
                 inference_passes = inference_passes.saturating_add(1);
             }
         }

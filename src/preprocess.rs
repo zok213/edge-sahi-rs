@@ -1,31 +1,35 @@
 //! Pure-Rust RGB bilinear resizing and planar NCHW `f32` normalization for NPU input tensors.
 
-/// Bilinearly resizes a packed RGB (`H x W x 3`, `u8`) image into `(dst_w, dst_h)`.
+/// Bilinearly resizes a packed RGB (`H x W x 3`, `u8`) image into `(dst_w, dst_h)`, writing into
+/// `out` and reusing its existing heap capacity across frames.
 ///
-/// Returns an empty vector if dimensions are zero or `src_rgb` is shorter than `src_w * src_h * 3`.
-#[must_use]
-pub fn resize_rgb_bilinear(
+/// Clears `out` and returns `false` if dimensions are zero, overflow, or `src_rgb` is shorter than
+/// `src_w * src_h * 3`.
+pub fn resize_rgb_bilinear_into(
     src_rgb: &[u8],
     src_w: u32,
     src_h: u32,
     dst_w: u32,
     dst_h: u32,
-) -> Vec<u8> {
+    out: &mut Vec<u8>,
+) -> bool {
+    out.clear();
     let channels = 3_usize;
     let sw = src_w as usize;
     let sh = src_h as usize;
     let dw = dst_w as usize;
     let dh = dst_h as usize;
-    if sw == 0
-        || sh == 0
-        || dw == 0
-        || dh == 0
-        || src_rgb.len() < sw.saturating_mul(sh).saturating_mul(channels)
-    {
-        return Vec::new();
+    let Some(src_len) = sw.checked_mul(sh).and_then(|p| p.checked_mul(channels)) else {
+        return false;
+    };
+    let Some(dst_len) = dw.checked_mul(dh).and_then(|p| p.checked_mul(channels)) else {
+        return false;
+    };
+    if sw == 0 || sh == 0 || dw == 0 || dh == 0 || src_rgb.len() < src_len {
+        return false;
     }
 
-    let mut out = vec![0_u8; dw * dh * channels];
+    out.resize(dst_len, 0);
     let scale_x = if dw > 1 {
         (sw.saturating_sub(1)) as f32 / (dw - 1) as f32
     } else {
@@ -66,21 +70,45 @@ pub fn resize_rgb_bilinear(
         }
     }
 
+    true
+}
+
+/// Bilinearly resizes a packed RGB (`H x W x 3`, `u8`) image into `(dst_w, dst_h)`.
+///
+/// Returns an empty vector if dimensions are zero or `src_rgb` is shorter than `src_w * src_h * 3`.
+#[must_use]
+pub fn resize_rgb_bilinear(
+    src_rgb: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let _ = resize_rgb_bilinear_into(src_rgb, src_w, src_h, dst_w, dst_h, &mut out);
     out
 }
 
 /// Converts a packed RGB (`H x W x 3`, `u8`) image into planar NCHW (`1 x 3 x H x W`, `f32`)
-/// normalized to `[0.0, 1.0]` for ONNX Runtime, Qualcomm QNN, or TensorRT inputs.
-#[must_use]
-pub fn rgb_to_nchw_f32(rgb: &[u8], width: u32, height: u32) -> Vec<f32> {
+/// normalized to `[0.0, 1.0]`, reusing `out`'s existing heap capacity across frames.
+///
+/// Clears `out` and returns `false` if dimensions are zero, overflow, or `rgb` is shorter than
+/// `width * height * 3`.
+pub fn rgb_to_nchw_f32_into(rgb: &[u8], width: u32, height: u32, out: &mut Vec<f32>) -> bool {
+    out.clear();
     let w = width as usize;
     let h = height as usize;
-    let plane = w.saturating_mul(h);
-    if plane == 0 || rgb.len() < plane.saturating_mul(3) {
-        return Vec::new();
+    let Some(plane) = w.checked_mul(h) else {
+        return false;
+    };
+    let Some(total) = plane.checked_mul(3) else {
+        return false;
+    };
+    if plane == 0 || rgb.len() < total {
+        return false;
     }
 
-    let mut out = vec![0.0_f32; plane * 3];
+    out.resize(total, 0.0);
     let inv = 1.0_f32 / 255.0_f32;
     for i in 0..plane {
         let base = i * 3;
@@ -88,5 +116,14 @@ pub fn rgb_to_nchw_f32(rgb: &[u8], width: u32, height: u32) -> Vec<f32> {
         out[plane + i] = f32::from(rgb[base + 1]) * inv;
         out[2 * plane + i] = f32::from(rgb[base + 2]) * inv;
     }
+    true
+}
+
+/// Converts a packed RGB (`H x W x 3`, `u8`) image into planar NCHW (`1 x 3 x H x W`, `f32`)
+/// normalized to `[0.0, 1.0]` for ONNX Runtime, Qualcomm QNN, or TensorRT inputs.
+#[must_use]
+pub fn rgb_to_nchw_f32(rgb: &[u8], width: u32, height: u32) -> Vec<f32> {
+    let mut out = Vec::new();
+    let _ = rgb_to_nchw_f32_into(rgb, width, height, &mut out);
     out
 }

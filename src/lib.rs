@@ -15,8 +15,10 @@ pub use backend::{MockNpuBackend, NpuBackend, SahiEngine};
 pub use batch::{TileBatch, schedule_batches};
 pub use decode::{BBox, Detection, decode_yolo_standard, decode_yolo26_end2end};
 pub use fusion::{class_aware_nms, weighted_boxes_fusion};
-pub use metrics::{EvalSummary, evaluate_detections};
-pub use preprocess::{resize_rgb_bilinear, rgb_to_nchw_f32};
+pub use metrics::{EvalSummary, average_precision, evaluate_detections};
+pub use preprocess::{
+    resize_rgb_bilinear, resize_rgb_bilinear_into, rgb_to_nchw_f32, rgb_to_nchw_f32_into,
+};
 pub use tiler::{
     TileConfig, TileRect, altitude_adaptive_tile_size, crop_rgb_tile, crop_rgb_tile_into,
     plan_tiles,
@@ -556,5 +558,162 @@ mod tests {
         assert!(short_det.is_empty());
         assert_eq!(short_passes, 0);
         assert!(short_engine.backend.calls.is_empty());
+    }
+
+    #[test]
+    fn sahi_engine_resizes_mismatched_tiles_to_backend_input_size() {
+        struct FixedSizeCheckBackend {
+            expected: (u32, u32),
+            seen_lens: Vec<usize>,
+        }
+
+        impl NpuBackend for FixedSizeCheckBackend {
+            fn name(&self) -> &'static str {
+                "size-check"
+            }
+
+            fn input_size(&self) -> (u32, u32) {
+                self.expected
+            }
+
+            fn infer_tile(&mut self, tile_rgb: &[u8], _tile: TileRect) -> Vec<Detection> {
+                self.seen_lens.push(tile_rgb.len());
+                Vec::new()
+            }
+        }
+
+        let cfg = TileConfig {
+            frame_width: 12,
+            frame_height: 10,
+            tile_width: 8,
+            tile_height: 8,
+            overlap_ratio: 0.0,
+        };
+        let frame = [50_u8, 100, 150].repeat(12 * 10);
+        let mut engine = SahiEngine::new(FixedSizeCheckBackend {
+            expected: (4, 4),
+            seen_lens: Vec::new(),
+        });
+        let (_fused, passes) = engine.run_frame(&frame, &cfg, true, 0.5);
+        assert!(passes > 0);
+        assert!(engine.backend.seen_lens.iter().all(|&l| l == 4 * 4 * 3));
+    }
+
+    #[test]
+    fn preprocess_into_reuses_capacity_and_rejects_invalid_dims() {
+        let src = [10_u8, 20, 30].repeat(4 * 4);
+        let mut buf = Vec::with_capacity(64 * 3);
+        let cap = buf.capacity();
+        assert!(resize_rgb_bilinear_into(&src, 4, 4, 6, 6, &mut buf));
+        assert_eq!(buf.len(), 6 * 6 * 3);
+        assert_eq!(buf.capacity(), cap);
+        assert!(!resize_rgb_bilinear_into(&src, 0, 4, 6, 6, &mut buf));
+        assert!(buf.is_empty());
+
+        let mut nchw = Vec::with_capacity(128);
+        let nchw_cap = nchw.capacity();
+        assert!(rgb_to_nchw_f32_into(&src, 4, 4, &mut nchw));
+        assert_eq!(nchw.len(), 4 * 4 * 3);
+        assert_eq!(nchw.capacity(), nchw_cap);
+        assert!(!rgb_to_nchw_f32_into(&[0_u8; 3], 4, 4, &mut nchw));
+        assert!(nchw.is_empty());
+    }
+
+    #[test]
+    fn altitude_adaptive_tile_always_aligns_with_unaligned_bounds() {
+        let low = altitude_adaptive_tile_size(10.0, 640, 330, 950);
+        let high = altitude_adaptive_tile_size(120.0, 640, 330, 950);
+        assert_eq!(low % 32, 0);
+        assert_eq!(high % 32, 0);
+        assert!(high >= 330 && low <= 950);
+    }
+
+    #[test]
+    fn wbf_and_nms_do_not_merge_disjoint_boxes_at_zero_iou_threshold() {
+        let a = Detection {
+            bbox: BBox {
+                x1: 0.0,
+                y1: 0.0,
+                x2: 10.0,
+                y2: 10.0,
+            },
+            score: 0.9,
+            class_id: 0,
+        };
+        let b = Detection {
+            bbox: BBox {
+                x1: 100.0,
+                y1: 100.0,
+                x2: 110.0,
+                y2: 110.0,
+            },
+            score: 0.8,
+            class_id: 0,
+        };
+        assert_eq!(weighted_boxes_fusion(&[a, b], 0.0, 0.0).len(), 2);
+        assert_eq!(class_aware_nms(&[a, b], 0.0).len(), 2);
+    }
+
+    #[test]
+    fn average_precision_and_evaluate_handle_non_finite_and_ranking() {
+        let gt1 = Detection {
+            bbox: BBox {
+                x1: 0.0,
+                y1: 0.0,
+                x2: 10.0,
+                y2: 10.0,
+            },
+            score: 1.0,
+            class_id: 0,
+        };
+        let gt2 = Detection {
+            bbox: BBox {
+                x1: 20.0,
+                y1: 20.0,
+                x2: 30.0,
+                y2: 30.0,
+            },
+            score: 1.0,
+            class_id: 0,
+        };
+        let tp1 = Detection {
+            bbox: gt1.bbox,
+            score: 0.9,
+            class_id: 0,
+        };
+        let fp = Detection {
+            bbox: BBox {
+                x1: 50.0,
+                y1: 50.0,
+                x2: 60.0,
+                y2: 60.0,
+            },
+            score: 0.7,
+            class_id: 0,
+        };
+        let tp2 = Detection {
+            bbox: gt2.bbox,
+            score: 0.5,
+            class_id: 0,
+        };
+        let bad = Detection {
+            bbox: BBox {
+                x1: f32::NAN,
+                y1: 0.0,
+                x2: 10.0,
+                y2: 10.0,
+            },
+            score: 0.99,
+            class_id: 0,
+        };
+        // Ranked order: TP(p=1.0, r=0.5), FP(p=0.5, r=0.5), TP(p=2/3, r=1.0)
+        // AP = 0.5 * 1.0 + 0.5 * (2/3) = 5/6
+        let ap = average_precision(&[tp1, fp, tp2, bad], &[gt1, gt2, bad], 0, 0.5);
+        assert!((ap - (5.0 / 6.0)).abs() < 1e-4);
+
+        let summary = evaluate_detections(&[tp1, bad], &[gt1, bad], f32::NAN);
+        assert_eq!(summary.true_positives, 1);
+        assert_eq!(summary.false_positives, 0);
+        assert_eq!(summary.false_negatives, 0);
     }
 }
