@@ -6,7 +6,7 @@ use crate::decode::{BBox, Detection};
 #[must_use]
 pub fn class_aware_nms(detections: &[Detection], iou_threshold: f32) -> Vec<Detection> {
     let threshold = if iou_threshold.is_finite() {
-        iou_threshold
+        iou_threshold.clamp(0.0, 1.0)
     } else {
         0.5
     };
@@ -19,9 +19,13 @@ pub fn class_aware_nms(detections: &[Detection], iou_threshold: f32) -> Vec<Dete
 
     let mut kept: Vec<Detection> = Vec::with_capacity(sorted.len());
     for candidate in sorted {
-        let suppressed = kept
-            .iter()
-            .any(|k| k.class_id == candidate.class_id && k.bbox.iou(&candidate.bbox) >= threshold);
+        let suppressed = kept.iter().any(|k| {
+            if k.class_id != candidate.class_id {
+                return false;
+            }
+            let iou = k.bbox.iou(&candidate.bbox);
+            iou > 0.0 && iou >= threshold
+        });
         if !suppressed {
             kept.push(candidate);
         }
@@ -40,7 +44,7 @@ pub fn weighted_boxes_fusion(
     skip_box_threshold: f32,
 ) -> Vec<Detection> {
     let iou_thresh = if iou_threshold.is_finite() {
-        iou_threshold
+        iou_threshold.clamp(0.0, 1.0)
     } else {
         0.5
     };
@@ -68,7 +72,10 @@ pub fn weighted_boxes_fusion(
                 continue;
             }
             let iou = rep.bbox.iou(&det.bbox);
-            if iou >= best_iou {
+            if iou > 0.0
+                && ((best_idx.is_none() && iou >= best_iou)
+                    || (best_idx.is_some() && iou > best_iou))
+            {
                 best_iou = iou;
                 best_idx = Some(i);
             }
@@ -88,20 +95,20 @@ pub fn weighted_boxes_fusion(
 }
 
 fn recompute_cluster(members: &[Detection]) -> Detection {
-    let mut weight_sum = 0.0_f32;
-    let mut x1 = 0.0_f32;
-    let mut y1 = 0.0_f32;
-    let mut x2 = 0.0_f32;
-    let mut y2 = 0.0_f32;
+    let mut weight_sum = 0.0_f64;
+    let mut x1 = 0.0_f64;
+    let mut y1 = 0.0_f64;
+    let mut x2 = 0.0_f64;
+    let mut y2 = 0.0_f64;
     let mut max_score = 0.0_f32;
 
     for m in members {
-        let w = m.score.max(0.0);
+        let w = f64::from(m.score.max(0.0));
         weight_sum += w;
-        x1 += m.bbox.x1 * w;
-        y1 += m.bbox.y1 * w;
-        x2 += m.bbox.x2 * w;
-        y2 += m.bbox.y2 * w;
+        x1 += f64::from(m.bbox.x1) * w;
+        y1 += f64::from(m.bbox.y1) * w;
+        x2 += f64::from(m.bbox.x2) * w;
+        y2 += f64::from(m.bbox.y2) * w;
         if m.score > max_score {
             max_score = m.score;
         }
@@ -111,30 +118,30 @@ fn recompute_cluster(members: &[Detection]) -> Detection {
         let inv = 1.0 / weight_sum;
         return Detection {
             bbox: BBox {
-                x1: x1 * inv,
-                y1: y1 * inv,
-                x2: x2 * inv,
-                y2: y2 * inv,
+                x1: (x1 * inv) as f32,
+                y1: (y1 * inv) as f32,
+                x2: (x2 * inv) as f32,
+                y2: (y2 * inv) as f32,
             },
             score: max_score,
             class_id: members[0].class_id,
         };
     }
 
-    let inv_len = 1.0 / (members.len().max(1) as f32);
-    let (mut ux1, mut uy1, mut ux2, mut uy2) = (0.0_f32, 0.0_f32, 0.0_f32, 0.0_f32);
+    let inv_len = 1.0 / (members.len().max(1) as f64);
+    let (mut ux1, mut uy1, mut ux2, mut uy2) = (0.0_f64, 0.0_f64, 0.0_f64, 0.0_f64);
     for m in members {
-        ux1 += m.bbox.x1;
-        uy1 += m.bbox.y1;
-        ux2 += m.bbox.x2;
-        uy2 += m.bbox.y2;
+        ux1 += f64::from(m.bbox.x1);
+        uy1 += f64::from(m.bbox.y1);
+        ux2 += f64::from(m.bbox.x2);
+        uy2 += f64::from(m.bbox.y2);
     }
     Detection {
         bbox: BBox {
-            x1: ux1 * inv_len,
-            y1: uy1 * inv_len,
-            x2: ux2 * inv_len,
-            y2: uy2 * inv_len,
+            x1: (ux1 * inv_len) as f32,
+            y1: (uy1 * inv_len) as f32,
+            x2: (ux2 * inv_len) as f32,
+            y2: (uy2 * inv_len) as f32,
         },
         score: max_score,
         class_id: members[0].class_id,
